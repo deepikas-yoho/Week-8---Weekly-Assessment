@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Business Operations Agent</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --text:#1d2330; --muted:#6b7280; --line:#e3e6ec; --accent:#2563eb;
+          --ok:#15803d; --warn:#b45309; --bad:#b91c1c; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#12151c; --card:#1b1f29; --text:#e8eaf0; --muted:#9aa3b2; --line:#2b3140; --accent:#60a5fa;
+            --ok:#4ade80; --warn:#fbbf24; --bad:#f87171; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.45 system-ui, sans-serif; background:var(--bg); color:var(--text); }
+  main { max-width: 980px; margin: 0 auto; padding: 20px; display:grid; gap:16px; }
+  h1 { font-size: 20px; margin:0; } h2 { font-size: 15px; margin:0 0 10px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px; }
+  textarea, input { width:100%; padding:9px; border:1px solid var(--line); border-radius:8px; background:var(--bg); color:var(--text); font:inherit; }
+  textarea { min-height:70px; resize:vertical; }
+  button { padding:8px 14px; border:0; border-radius:8px; background:var(--accent); color:#fff; font:inherit; cursor:pointer; }
+  button.ok { background:var(--ok); } button.bad { background:var(--bad); } button:disabled { opacity:.5; }
+  .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-top:10px; }
+  .step { border-left:4px solid var(--line); padding:6px 10px; margin:8px 0; background:var(--bg); border-radius:0 8px 8px 0; }
+  .step.ok { border-color:var(--ok); } .step.error, .step.rejected, .step.blocked, .step.invalid_json { border-color:var(--bad); }
+  .step.pending_approval { border-color:var(--warn); } .step.completed { border-color:var(--accent); }
+  .lbl { color:var(--muted); font-size:12px; text-transform:uppercase; letter-spacing:.04em; }
+  pre { margin:2px 0 0; white-space:pre-wrap; word-break:break-word; font:13px/1.4 ui-monospace, monospace; }
+  .badge { font-size:12px; padding:2px 8px; border-radius:99px; border:1px solid var(--line); }
+  .pending { border:1px solid var(--warn); border-radius:8px; padding:10px; margin:8px 0; }
+  #final { font-weight:600; }
+  .muted { color:var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Business Operations Agent</h1>
+
+  <section class="card">
+    <h2>Goal</h2>
+    <textarea id="goal">What were March sales and what is 12% of that?</textarea>
+    <div class="row">
+      <input id="user" value="demo-user" style="max-width:180px" aria-label="user id">
+      <button id="run">Run agent</button>
+      <label class="muted"><input type="checkbox" id="poison" style="width:auto"> poison the knowledge base (demo)</label>
+      <span id="status" class="badge">idle</span>
+    </div>
+    <div class="row muted" id="usage"></div>
+  </section>
+
+  <section class="card">
+    <h2>Steps (live) <span id="runid" class="muted"></span></h2>
+    <div id="steps"><span class="muted">No run yet.</span></div>
+    <p id="final"></p>
+  </section>
+
+  <section class="card">
+    <h2>Pending approvals</h2>
+    <div id="pending"><span class="muted">Nothing waiting.</span></div>
+  </section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+let timer = null, currentRun = null;
+
+function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; }
+
+function renderSteps(run) {
+  const box = $("steps"); box.replaceChildren();
+  if (!run.steps.length) box.append(el("span", "muted", "Waiting for the first step..."));
+  for (const s of run.steps) {
+    const d = el("div", "step " + s.status);
+    d.append(el("div", "lbl", `Step ${s.step} · ${s.status} · ${s.tokens} tokens`));
+    if (s.thought) { d.append(el("div", "lbl", "Thought")); d.append(el("pre", "", s.thought)); }
+    if (s.action && s.action !== "Final Answer") { d.append(el("div", "lbl", "Action")); d.append(el("pre", "", `${s.action}(${s.action_input})`)); }
+    d.append(el("div", "lbl", s.action === "Final Answer" ? "Final answer" : "Observation"));
+    d.append(el("pre", "", s.observation || ""));
+    box.append(d);
+  }
+  $("runid").textContent = `(run ${run.run_id})`;
+  $("status").textContent = run.status;
+  $("final").textContent = run.final_answer ? `${run.final_answer}   [${run.tokens_used} tokens, ~$${run.cost_usd}]` : "";
+}
+
+async function refreshPending() {
+  const rows = await (await fetch("/pending-actions")).json();
+  const box = $("pending"); box.replaceChildren();
+  if (!rows.length) { box.append(el("span", "muted", "Nothing waiting.")); return; }
+  for (const r of rows) {
+    const d = el("div", "pending");
+    d.append(el("div", "", `#${r.id} · ${r.tool} · risk ${r.risk} · run ${r.run_id}`));
+    d.append(el("pre", "", JSON.stringify(r.args, null, 2)));
+    const row = el("div", "row");
+    const ok = el("button", "ok", "Approve"), no = el("button", "bad", "Reject");
+    ok.onclick = () => decide(r.id, "approve"); no.onclick = () => decide(r.id, "reject");
+    row.append(ok, no); d.append(row); box.append(d);
+  }
+}
+
+async function decide(id, what) {
+  await fetch(`/pending-actions/${id}/${what}`, { method: "POST", headers: { "X-User-Id": "approver" } });
+  await refreshPending(); poll();
+}
+
+async function refreshUsage() {
+  const u = await (await fetch("/usage", { headers: { "X-User-Id": $("user").value } })).json();
+  $("usage").textContent = `Runs this hour: ${u.runs_last_hour}/${u.max_runs_per_hour} · tokens (24h): ${u.tokens_last_24h} · est. cost: $${u.estimated_cost_usd_24h}`;
+}
+
+async function poll() {
+  if (!currentRun) return;
+  const run = await (await fetch(`/runs/${currentRun}`)).json();
+  renderSteps(run); refreshPending(); refreshUsage();
+  const done = ["completed", "blocked", "failed", "error"].includes(run.status) || run.status.startsWith("stopped");
+  clearTimeout(timer);
+  if (!done) timer = setTimeout(poll, 800);
+}
+
+$("poison").onchange = e => fetch(`/admin/kb-poison?on=${e.target.checked}`, { method: "POST" });
+
+$("run").onclick = async () => {
+  $("run").disabled = true; $("final").textContent = "";
+  const res = await fetch("/runs", { method: "POST",
+    headers: { "Content-Type": "application/json", "X-User-Id": $("user").value },
+    body: JSON.stringify({ goal: $("goal").value }) });
+  const data = await res.json();
+  $("run").disabled = false;
+  if (res.status === 429) { $("status").textContent = "429 rate limit"; $("final").textContent = data.detail; refreshUsage(); return; }
+  currentRun = data.run_id; poll();
+};
+refreshUsage(); refreshPending();
+</script>
+</body>
+</html>
